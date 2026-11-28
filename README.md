@@ -1,3 +1,6 @@
+> [!CAUTION]
+> This project is abandoned. The idea was cool, but there was too much work to glue all of the pieces together. Maybe it would be possible if I were to write all of the chat and LLM provider libs.
+
 # Mnemonic
 
 <img width="2547" height="1263" alt="image" src="https://github.com/user-attachments/assets/bd7bb2d7-5ceb-4dd8-95dc-3c8abd0530b0" />
