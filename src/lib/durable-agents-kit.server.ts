@@ -10,6 +10,7 @@ import type { ThreadRunStatus } from "@/db/schema.server";
 import { env } from "@/env";
 import * as Kit from "@/lib/kit";
 import type { SafeId } from "@/lib/safe-id";
+import { isSkippableStreamDelta } from "@/lib/skip-stream-delta";
 import type { WorkTiming } from "@/routes/_protected.chat.$threadId/-thread-types";
 
 const CACHE_TTL_SECONDS = 30 * 60;
@@ -21,13 +22,41 @@ const PUBLISH_RETRY = {
   backoff: "exponential" as const,
 };
 
+/** Deltas stay off the replay list; live publish still reaches in-process subscribers. */
+class ReplayFilteredRedisServerCache extends RedisServerCache {
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- RedisServerCache.listPush contract.
+  override async listPush(key: string, value: unknown): Promise<void> {
+    if (isSkippableStreamDelta(value)) {
+      return;
+    }
+
+    await super.listPush(key, value);
+  }
+}
+
+/** Deltas are localOnly: in-process SSE still sees them; Redis Streams never XADDs them. */
+class ReplayFilteredRedisStreamsPubSub extends RedisStreamsPubSub {
+  override async publish(
+    topic: string,
+    event: Omit<Event, "id" | "createdAt">,
+    options?: { localOnly?: boolean },
+  ): Promise<void> {
+    if (isSkippableStreamDelta(event)) {
+      await super.publish(topic, event, { ...options, localOnly: true });
+      return;
+    }
+
+    await super.publish(topic, event, options);
+  }
+}
+
 // node-redis emits `error` on the client itself; without a listener a dropped connection is an
 // unhandled event that takes the process down.
 const cacheClient = createClient({ url: env.REDIS_URL }).on("error", (error) => {
   console.error("[durable-agents] redis cache client error", error);
 });
 
-export const durableAgentsCache = new RedisServerCache(
+export const durableAgentsCache = new ReplayFilteredRedisServerCache(
   {
     // `RedisClient` is typed against ioredis' lowercase `llen`/`rpush`/`lrange`, which node-redis
     // spells `lLen`/`rPush`/`lRange`. Those three are the only members it is missing, and
@@ -38,13 +67,12 @@ export const durableAgentsCache = new RedisServerCache(
   { ...nodeRedisPreset, ttlSeconds: CACHE_TTL_SECONDS },
 );
 
-export const durableAgentsPubsub = new RedisStreamsPubSub({
+export const durableAgentsPubsub = new ReplayFilteredRedisStreamsPubSub({
   url: env.REDIS_URL,
   // Every subscribe replays its topic's stream from the beginning, and Redis keeps a stream
   // until something deletes it. Nothing older than the cache is replayable anyway.
   streamIdleTtlMs: STREAM_IDLE_TTL_MS,
 });
-
 export class DurableAgentsError extends TaggedError("DurableAgentsError")<{
   cause: unknown;
   message: string;

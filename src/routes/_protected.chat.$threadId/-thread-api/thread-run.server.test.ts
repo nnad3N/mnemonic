@@ -4,7 +4,7 @@ import { nanoid } from "nanoid";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { ThreadRunStatus } from "@/db/schema.server";
-import { threadRun } from "@/db/schema.server";
+import { threadReply, threadRun } from "@/db/schema.server";
 import { dbKit } from "@/lib/db-kit.server";
 import type { DbKit } from "@/lib/db-kit.server";
 import type { DurableAgentsApi, DurableAgentsKit } from "@/lib/durable-agents-kit.server";
@@ -12,6 +12,7 @@ import type { Kits } from "@/lib/kit";
 import * as Kit from "@/lib/kit";
 import { createSafeId, toSafeId } from "@/lib/safe-id";
 import type { SafeId } from "@/lib/safe-id";
+import { reconcileRuns } from "@/routes/api/-chat-shared.server";
 import { clearDatabase } from "@/test/clear-database";
 import { expectOk } from "@/test/result";
 import { seedUser } from "@/test/seed";
@@ -20,7 +21,10 @@ import { deleteThreadRunFn, stopThreadRunFn } from "./thread-run.server";
 
 const db = Kit.get(dbKit);
 
-const createFakeDurableAgentsKit = (cancelled: SafeId<"run">[]) => {
+const createFakeDurableAgentsKit = (
+  cancelled: SafeId<"run">[],
+  published: Array<{ runId: SafeId<"run">; status: ThreadRunStatus }> = [],
+) => {
   const api: DurableAgentsApi = {
     connect: async () => Promise.resolve(Result.ok()),
     publishCancel: async ({ runId }) => {
@@ -28,7 +32,11 @@ const createFakeDurableAgentsKit = (cancelled: SafeId<"run">[]) => {
 
       return Promise.resolve(Result.ok());
     },
-    publishRunEvent: async () => Promise.resolve(Result.ok()),
+    publishRunEvent: async ({ runId, status }) => {
+      published.push({ runId, status });
+
+      return Promise.resolve(Result.ok());
+    },
     publishRunTiming: async () => Promise.resolve(Result.ok()),
     subscribeCancel: async () =>
       Promise.resolve(Result.ok(async () => Promise.resolve(Result.ok()))),
@@ -110,5 +118,47 @@ describe("thread runs", () => {
     expectOk(await deleteThreadRunFn(ctx, { threadId: running.threadId }));
 
     expect(await runStatuses()).toEqual(["running"]);
+  });
+
+  it("interrupts a running row not in the registry and closes open work", async () => {
+    const { runId, threadId } = await seedRun({ status: "running", userId });
+    const userMessageId = nanoid();
+    const startedAt = "2026-01-01T00:00:00.000Z";
+    const published: Array<{ runId: SafeId<"run">; status: ThreadRunStatus }> = [];
+
+    expectOk(
+      await db.run((database) =>
+        database.insert(threadReply).values({
+          userMessageId,
+          threadId,
+          workTimings: [{ startedAt }],
+        }),
+      ),
+    );
+
+    const dead = expectOk(
+      await reconcileRuns(
+        Kit.createContext(dbKit, createFakeDurableAgentsKit(cancelled, published)),
+        {
+          isRunAlive: () => false,
+          runs: [{ runId, threadId, userId: toSafeId<"user">(userId) }],
+        },
+      ),
+    );
+
+    expect(dead).toEqual([runId]);
+    expect(await runStatuses()).toEqual(["interrupted"]);
+    expect(published).toEqual([{ runId, status: "interrupted" }]);
+
+    const [reply] = expectOk(
+      await db.run((database) =>
+        database
+          .select({ workTimings: threadReply.workTimings })
+          .from(threadReply)
+          .where(eq(threadReply.userMessageId, userMessageId)),
+      ),
+    );
+
+    expect(reply.workTimings).toEqual([{ startedAt, endedAt: expect.any(String) }]);
   });
 });

@@ -36,12 +36,11 @@ export const getThreadStatesFn = Kit.gen(async function* (
       .where(eq(threadRun.userId, input.userId)),
   );
 
-  const dead = yield* await reconcileRuns(
-    ctx,
-    runs
+  const dead = yield* await reconcileRuns(ctx, {
+    runs: runs
       .filter((run) => run.status === "running")
       .map(({ runId, threadId }) => ({ runId, threadId, userId: input.userId })),
-  );
+  });
 
   const states: ThreadRunState[] = runs.map(({ runId, ...run }) =>
     dead.includes(runId) ? { ...run, status: "interrupted" } : run,

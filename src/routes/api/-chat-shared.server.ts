@@ -1,27 +1,22 @@
 import { toAISdkStream } from "@mastra/ai-sdk";
+import { globalRunRegistry } from "@mastra/core/agent/durable";
 import type { DurableAgentStreamResult } from "@mastra/core/agent/durable";
 import type { InferUIMessageChunk } from "ai";
 import { createUIMessageStream } from "ai";
-import { Result, TaggedError } from "better-result";
+import { Result } from "better-result";
 import { and, eq, inArray } from "drizzle-orm";
 import * as v from "valibot";
 
-import { threadRun } from "@/db/schema.server";
+import { threadReply, threadRun } from "@/db/schema.server";
 import type { DbKit } from "@/lib/db-kit.server";
 import type { DurableAgentsKit, RunTiming } from "@/lib/durable-agents-kit.server";
 import type { Kits } from "@/lib/kit";
 import * as Kit from "@/lib/kit";
 import type { SafeId } from "@/lib/safe-id";
-import { getMnemonicAgent, MnemonicAgentIds } from "@/mastra/agents/id.server";
 import type { MnemonicToolName } from "@/mastra/mnemonic-tool-types.server";
 import { createNoteOutputSchema } from "@/mastra/tools/create-note-tool.server";
 import { updateNoteOutputSchema } from "@/mastra/tools/update-note-tool.server";
-import type { ThreadUIMessage } from "@/routes/_protected.chat.$threadId/-thread-types";
-
-class ReconcileRunsError extends TaggedError("ReconcileRunsError")<{
-  message: string;
-  cause: unknown;
-}> {}
+import type { ThreadUIMessage, WorkTiming } from "@/routes/_protected.chat.$threadId/-thread-types";
 
 type Run = {
   runId: SafeId<"run">;
@@ -31,31 +26,47 @@ type Run = {
 
 type ReconcileRunsCtx = Kits<[DbKit, DurableAgentsKit]>;
 
+type IsRunAlive = (runId: string) => boolean;
+
+/** In-process durable driver only. Orphaned workflow snapshots are not alive. */
+export const isRunAliveInProcess: IsRunAlive = (runId) => globalRunRegistry.has(runId);
+
+export const closeOpenWorkTimings = (
+  workTimings: WorkTiming[],
+  endedAt = Temporal.Now.instant().toString(),
+): WorkTiming[] => {
+  if (workTimings.every((work) => work.endedAt !== undefined)) {
+    return workTimings;
+  }
+
+  return workTimings.map((work) => (work.endedAt !== undefined ? work : { ...work, endedAt }));
+};
+
+type ReconcileRunsInput = {
+  isRunAlive?: IsRunAlive;
+  runs: Run[];
+};
+
 /**
  * A run that dies with its process never reaches its terminal callback, so its row stays
  * `running` with nothing left to flip it. Settled at read time rather than by a boot job so
  * nothing depends on a process outliving anything. Returns the run ids it interrupted.
+ *
+ * Alive means an in-process registry entry. `listActiveRuns()` lists orphaned snapshots and must
+ * not be treated as live.
  */
-export const reconcileRuns = Kit.gen(async function* (ctx: ReconcileRunsCtx, runs: Run[]) {
+export const reconcileRuns = Kit.gen(async function* (
+  ctx: ReconcileRunsCtx,
+  { isRunAlive = isRunAliveInProcess, runs }: ReconcileRunsInput,
+) {
   if (runs.length === 0) {
     return Result.ok([]);
   }
 
-  const alive: string[] = [];
-
-  for (const agentId of MnemonicAgentIds.values) {
-    const listed = yield* await Result.tryPromise({
-      try: async () => getMnemonicAgent(agentId).listActiveRuns(),
-      catch: (cause) => new ReconcileRunsError({ message: "Failed to list active runs", cause }),
-    });
-
-    alive.push(...listed.runs.map((run) => run.runId));
-  }
-
-  const dead = runs.map((run) => run.runId).filter((runId) => !alive.includes(runId));
+  const dead = runs.filter((run) => !isRunAlive(run.runId));
 
   if (dead.length === 0) {
-    return Result.ok(dead);
+    return Result.ok([]);
   }
 
   // A run that settled between the DB read and here already wrote its own status.
@@ -63,20 +74,60 @@ export const reconcileRuns = Kit.gen(async function* (ctx: ReconcileRunsCtx, run
     db
       .update(threadRun)
       .set({ status: "interrupted", finishedAt: new Date() })
-      .where(and(inArray(threadRun.runId, dead), eq(threadRun.status, "running")))
-      .returning({ runId: threadRun.runId }),
+      .where(
+        and(
+          inArray(
+            threadRun.runId,
+            dead.map((run) => run.runId),
+          ),
+          eq(threadRun.status, "running"),
+        ),
+      )
+      .returning({ runId: threadRun.runId, threadId: threadRun.threadId }),
   );
+
+  if (interrupted.length === 0) {
+    return Result.ok([]);
+  }
+
+  const interruptedThreadIds = interrupted.map(({ threadId }) => threadId);
+  const replies = yield* await ctx.db.run((db) =>
+    db
+      .select({
+        userMessageId: threadReply.userMessageId,
+        workTimings: threadReply.workTimings,
+      })
+      .from(threadReply)
+      .where(inArray(threadReply.threadId, interruptedThreadIds)),
+  );
+
+  const endedAt = Temporal.Now.instant().toString();
+
+  for (const reply of replies) {
+    const workTimings = closeOpenWorkTimings(reply.workTimings, endedAt);
+
+    if (workTimings === reply.workTimings) {
+      continue;
+    }
+
+    (
+      await ctx.db.run((db) =>
+        db
+          .update(threadReply)
+          .set({ workTimings })
+          .where(eq(threadReply.userMessageId, reply.userMessageId)),
+      )
+    ).tapError(console.error);
+  }
 
   for (const run of runs) {
     if (interrupted.some(({ runId }) => runId === run.runId)) {
-      const published = await ctx.durableAgents.publishRunEvent({
-        ...run,
-        status: "interrupted",
-      });
-
-      if (Result.isError(published)) {
-        console.error(published.error);
-      }
+      (
+        await ctx.durableAgents.publishRunEvent({
+          ...run,
+          status: "interrupted",
+        })
+      ).tapError(console.error);
     }
   }
 

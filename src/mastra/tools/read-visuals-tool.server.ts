@@ -1,13 +1,11 @@
 import type { ToolResultOutput } from "@ai-sdk/provider-utils";
-import { DownloadError, downloadBlob } from "@ai-sdk/provider-utils";
-import { detectMimeType } from "@kreuzberg/node";
 import type { RequestContext } from "@mastra/core/request-context";
 import { createTool } from "@mastra/core/tools";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
-import type { UnhandledException } from "better-result";
 import { Result } from "better-result";
 import * as v from "valibot";
 
+import { downloadUrl } from "@/lib/download-url.server";
 import { ToolError } from "@/lib/errors/tool-error";
 import { ImageMimeType } from "@/lib/file-validation";
 import type { GetAttachmentError } from "@/lib/get-attachment.server";
@@ -20,21 +18,6 @@ import {
   loadMentionedFile,
   visualSchema,
 } from "@/mastra/tools/file-tool-helpers.server";
-
-const DOWNLOAD_TIMEOUT_MS = 30_000;
-const DOWNLOAD_RETRY_DELAY_MS = 500;
-
-const isTransientDownloadError = ({ cause }: UnhandledException) => {
-  if (!DownloadError.isInstance(cause)) {
-    return false;
-  }
-
-  if (cause.statusCode === undefined) {
-    return true;
-  }
-
-  return cause.statusCode === 429 || cause.statusCode >= 500;
-};
 
 const inputSchema = v.object({
   fileKey: v.optional(
@@ -109,28 +92,15 @@ const loadSource = async ({
     return Result.err(new GetFileError({ message: "Pass either a fileKey or a url." }));
   }
 
-  const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  const downloaded = await downloadUrl({ abortSignal, url });
 
-  const blob = await Result.tryPromise(
-    async ({ signal }) => downloadBlob(url, { abortSignal: signal }),
-    {
-      signal: abortSignal ? AbortSignal.any([timeout, abortSignal]) : timeout,
-      retry: {
-        times: 2,
-        delayMs: DOWNLOAD_RETRY_DELAY_MS,
-        backoff: "exponential",
-        shouldRetry: isTransientDownloadError,
-      },
-    },
-  );
-
-  if (Result.isError(blob)) {
+  if (Result.isError(downloaded)) {
     return Result.err(new GetFileError({ message: `"${url}" could not be downloaded.` }));
   }
 
-  const bytes = Buffer.from(await blob.value.arrayBuffer());
+  const { bytes, mimeType } = downloaded.value;
 
-  return Result.ok({ bytes, displayName: url, mimeType: detectMimeType(bytes) });
+  return Result.ok({ bytes, displayName: url, mimeType });
 };
 
 const toModelOutput = (output: ReadVisualsOutput): ToolResultOutput => {

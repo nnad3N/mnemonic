@@ -89,16 +89,63 @@ const getOpenWork = (timing: RunTiming): WorkTiming | undefined => {
   return last && !last.endedAt ? last : undefined;
 };
 
-const endWork = async (ctx: ChatCtx, runId: SafeId<"run">, timing: RunTiming) => {
+type PersistWorkTimingsInput = {
+  threadId: string;
+  timing: RunTiming;
+  userMessageId: string;
+};
+
+const persistWorkTimings = async (
+  ctx: ChatCtx,
+  { threadId, timing, userMessageId }: PersistWorkTimingsInput,
+) => {
+  (
+    await ctx.db.run((db) =>
+      db
+        .insert(threadReply)
+        .values({ userMessageId, threadId, workTimings: timing.workTimings })
+        .onConflictDoUpdate({
+          target: threadReply.userMessageId,
+          set: { workTimings: timing.workTimings },
+        }),
+    )
+  ).tapError(console.error);
+};
+
+type StartWorkInput = {
+  runId: SafeId<"run">;
+  threadId: string;
+  timing: RunTiming;
+  userMessageId: string;
+};
+
+const startWork = async (
+  ctx: ChatCtx,
+  { runId, threadId, timing, userMessageId }: StartWorkInput,
+) => {
+  if (getOpenWork(timing)) {
+    return;
+  }
+
+  timing.workTimings.push({ startedAt: Temporal.Now.instant().toString() });
+  (await ctx.durableAgents.publishRunTiming({ runId, timing })).tapError(console.error);
+  await persistWorkTimings(ctx, { threadId, timing, userMessageId });
+};
+
+type EndWorkInput = {
+  runId: SafeId<"run">;
+  threadId: string;
+  timing: RunTiming;
+  userMessageId: string;
+};
+
+const endWork = async (ctx: ChatCtx, { runId, threadId, timing, userMessageId }: EndWorkInput) => {
   const openWork = getOpenWork(timing);
   if (!openWork) return;
 
   openWork.endedAt = Temporal.Now.instant().toString();
-  const published = await ctx.durableAgents.publishRunTiming({ runId, timing });
-
-  if (Result.isError(published)) {
-    console.error(published.error);
-  }
+  (await ctx.durableAgents.publishRunTiming({ runId, timing })).tapError(console.error);
+  await persistWorkTimings(ctx, { threadId, timing, userMessageId });
 };
 
 type SettleRunInput = {
@@ -115,27 +162,15 @@ const settleRun = async (
   { status, runId, threadId, timing, userId, userMessageId }: SettleRunInput,
 ) => {
   const finishedAt = new Date();
-  const [recorded, timed] = await Promise.all([
+  const [recorded] = await Promise.all([
     ctx.db.run((db) =>
       db.update(threadRun).set({ status, finishedAt }).where(eq(threadRun.runId, runId)),
     ),
-    ctx.db.run((db) =>
-      db
-        .insert(threadReply)
-        .values({ userMessageId, threadId, workTimings: timing.workTimings })
-        .onConflictDoUpdate({
-          target: threadReply.userMessageId,
-          set: { workTimings: timing.workTimings },
-        }),
-    ),
+    persistWorkTimings(ctx, { threadId, timing, userMessageId }),
   ]);
 
   if (Result.isError(recorded)) {
     console.error(recorded.error);
-  }
-
-  if (Result.isError(timed)) {
-    console.error(timed.error);
   }
 
   const published = await ctx.durableAgents.publishRunEvent({ runId, status, threadId, userId });
@@ -230,12 +265,11 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
         untilIdle: true,
         onChunk: async (chunk) => {
           if (chunk.type === "text-start") {
-            await endWork(ctx, runId, timing);
+            await endWork(ctx, { runId, threadId, timing, userMessageId });
           }
 
-          if (WorkStartChunk.is(chunk.type) && !getOpenWork(timing)) {
-            timing.workTimings.push({ startedAt: Temporal.Now.instant().toString() });
-            (await ctx.durableAgents.publishRunTiming({ runId, timing })).tapError(console.error);
+          if (WorkStartChunk.is(chunk.type)) {
+            await startWork(ctx, { runId, threadId, timing, userMessageId });
           }
         },
         onFinish: async (event) => {
@@ -243,7 +277,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
 
           if (finishReason === "error") return;
 
-          await endWork(ctx, runId, timing);
+          await endWork(ctx, { runId, threadId, timing, userMessageId });
           await settleRun(ctx, {
             status: finishReason === "abort" ? "aborted" : "finished",
             runId,
@@ -256,7 +290,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
         onError: async ({ error }) => {
           console.error(error);
 
-          await endWork(ctx, runId, timing);
+          await endWork(ctx, { runId, threadId, timing, userMessageId });
           // A fatal error throws out of the durable loop before its final step, which is the
           // only place the reply is written; keep the steps that completed and were shown.
           const saved = await ctx.memory.saveMessages({

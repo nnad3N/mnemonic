@@ -4,7 +4,10 @@ import { Result } from "better-result";
 import MarkdownIt from "markdown-it";
 import * as v from "valibot";
 
+import { downloadUrl } from "@/lib/download-url.server";
 import { ToolError } from "@/lib/errors/tool-error";
+import { ImageMimeType } from "@/lib/file-validation";
+import { extractFileText } from "@/lib/get-file.server";
 import * as Kit from "@/lib/kit";
 import { memoryKit } from "@/lib/memory-kit.server";
 import { mnemonicRequestContextSchema } from "@/mastra/request-context.server";
@@ -14,68 +17,174 @@ const inputSchema = v.object({
   url: v.pipe(v.string(), v.url()),
 });
 
-const successOutputSchema = v.object({
-  type: v.literal("success"),
+const outputSchema = v.object({
   url: v.pipe(v.string(), v.nonEmpty()),
   title: v.optional(v.string()),
   description: v.optional(v.string()),
   markdown: v.pipe(v.string(), v.nonEmpty()),
 });
 
-const errorOutputSchema = v.object({
-  type: v.literal("error"),
-  url: v.pipe(v.string(), v.nonEmpty()),
-  message: v.string(),
-});
+type WebFetchOutput = v.InferOutput<typeof outputSchema>;
 
-const outputSchema = v.variant("type", [successOutputSchema, errorOutputSchema]);
+/** Path extensions that Kreuzberg extracts; Firecrawl markdown scrape cannot. */
+const DocumentPathExtension = Kit.literals.from()([
+  "7z",
+  "doc",
+  "docx",
+  "docm",
+  "dotm",
+  "dotx",
+  "epub",
+  "gz",
+  "gzip",
+  "msg",
+  "odt",
+  "ods",
+  "pdf",
+  "potx",
+  "ppsx",
+  "ppt",
+  "pptm",
+  "pptx",
+  "rtf",
+  "tar",
+  "tgz",
+  "xls",
+  "xlsb",
+  "xlsm",
+  "xlsx",
+  "xltm",
+  "xltx",
+  "zip",
+]);
 
-type WebFetchSuccess = v.InferOutput<typeof successOutputSchema>;
-type WebFetchError = v.InferOutput<typeof errorOutputSchema>;
+const isDocumentFetchUrl = (url: string): boolean => {
+  if (!URL.canParse(url)) {
+    return false;
+  }
 
-const fetchUrl = async (url: string): Promise<WebFetchSuccess | WebFetchError> => {
-  const documentResult = await Result.tryPromise(async () =>
-    firecrawl.scrape(url, {
-      formats: ["markdown"],
-      onlyMainContent: true,
-      timeout: FIRECRAWL_SCRAPE_TIMEOUT_MS,
-    }),
+  const pathname = new URL(url).pathname;
+  const lastSegment = pathname.split("/").pop() ?? "";
+  const dot = lastSegment.lastIndexOf(".");
+
+  if (dot <= 0 || dot === lastSegment.length - 1) {
+    return false;
+  }
+
+  return DocumentPathExtension.is(lastSegment.slice(dot + 1).toLowerCase());
+};
+
+const isHtmlMimeType = (mimeType: string) =>
+  mimeType === "text/html" || mimeType === "application/xhtml+xml";
+
+const fetchDocumentUrl = async (url: string): Promise<Result<WebFetchOutput, ToolError>> => {
+  const downloaded = (await downloadUrl({ url })).mapError(
+    () => new ToolError({ message: "Could not download that file." }),
   );
 
+  if (Result.isError(downloaded)) {
+    return downloaded;
+  }
+
+  const { bytes, mimeType } = downloaded.value;
+
+  if (ImageMimeType.is(mimeType)) {
+    return Result.err(
+      new ToolError({ message: "That URL is an image; it has no text to extract." }),
+    );
+  }
+
+  if (isHtmlMimeType(mimeType)) {
+    return Result.err(new ToolError({ message: "That URL is a web page, not the file itself." }));
+  }
+
+  const text = (
+    await extractFileText(
+      {
+        bytes,
+        displayName: url,
+        fileId: url,
+        mimeType,
+        sizeBytes: bytes.byteLength,
+      },
+      {},
+    )
+  ).mapError(() => new ToolError({ message: "This file has no extractable text." }));
+
+  if (Result.isError(text)) {
+    return text;
+  }
+
+  const markdown = text.value.trim();
+
+  if (!markdown) {
+    return Result.err(new ToolError({ message: "This file has no extractable text." }));
+  }
+
+  return Result.ok({ url, markdown });
+};
+
+const fetchPageUrl = async (url: string): Promise<Result<WebFetchOutput, ToolError>> => {
+  const documentResult = await Result.tryPromise({
+    try: async () =>
+      firecrawl.scrape(url, {
+        formats: ["markdown"],
+        onlyMainContent: true,
+        timeout: FIRECRAWL_SCRAPE_TIMEOUT_MS,
+      }),
+    catch: (cause) =>
+      new ToolError({
+        message: "Could not fetch that URL. Check the link or search for an alternative page.",
+        cause,
+      }),
+  });
+
   if (Result.isError(documentResult)) {
-    return {
-      type: "error",
-      url,
-      message: "Could not fetch that URL. Check the link or search for an alternative page.",
-    } satisfies WebFetchError;
+    return documentResult;
   }
 
   const document = documentResult.value;
   const markdown = document.markdown?.trim();
 
   if (!markdown) {
-    return {
-      type: "error",
-      url,
-      message: "The page was reached but no readable content was extracted. Try a different URL.",
-    } satisfies WebFetchError;
+    return Result.err(
+      new ToolError({ message: "The page was reached but no readable content was extracted." }),
+    );
   }
 
-  return {
-    type: "success",
+  return Result.ok({
     url: document.metadata?.sourceURL ?? document.metadata?.url ?? url,
     title: document.metadata?.title,
     description: document.metadata?.description,
     markdown,
-  } satisfies WebFetchSuccess;
+  });
+};
+
+const fetchUrl = async (url: string): Promise<Result<WebFetchOutput, ToolError>> => {
+  if (isDocumentFetchUrl(url)) {
+    return fetchDocumentUrl(url);
+  }
+
+  return fetchPageUrl(url);
+};
+
+const executeFetch = async (url: string): Promise<WebFetchOutput> => {
+  const result = await fetchUrl(url);
+
+  if (Result.isError(result)) {
+    throw result.error;
+  }
+
+  return result.value;
 };
 
 export const webFetchTool = createTool({
   id: "web-fetch",
   inputSchema: toStandardJsonSchema(inputSchema),
   outputSchema: toStandardJsonSchema(outputSchema),
-  description: "Fetches one URL and returns its main content as markdown.",
-  execute: async ({ url }) => fetchUrl(url),
+  description:
+    "Fetches one URL: a web page as markdown, or a document (PDF, Office, zip) as extracted text.",
+  execute: async ({ url }) => executeFetch(url),
 });
 
 const markdownIt = new MarkdownIt({ linkify: true });
@@ -118,7 +227,7 @@ export const userLinkWebFetchTool = createTool({
   outputSchema: toStandardJsonSchema(outputSchema),
   requestContextSchema: toStandardJsonSchema(mnemonicRequestContextSchema),
   description:
-    "Fetches one URL and returns its main content as markdown. Only a link the user wrote in this conversation can be fetched.",
+    "Fetches one URL: a web page as markdown, or a document (PDF, Office, zip) as extracted text. Only a link the user wrote in this conversation can be fetched.",
   execute: async ({ url }, { requestContext }) => {
     const listed = await Kit.get(memoryKit).listMessages({
       threadId: requestContext.get("threadId"),
@@ -137,14 +246,12 @@ export const userLinkWebFetchTool = createTool({
       .map((part) => part.text);
 
     if (!isUserProvidedUrl(url, texts)) {
-      return {
-        type: "error",
-        url,
+      throw new ToolError({
         message:
           "Not a link the user provided. Only links from the user's messages can be fetched.",
-      } satisfies WebFetchError;
+      });
     }
 
-    return fetchUrl(url);
+    return executeFetch(url);
   },
 });

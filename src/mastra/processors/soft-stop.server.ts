@@ -36,7 +36,7 @@ const createSoftStop = (toolCallSteps: number) => ({
 });
 
 export const readerSoftStop = createSoftStop(5);
-export const workerSoftStop = createSoftStop(15);
+export const workerSoftStop = createSoftStop(10);
 
 const SubagentId = Kit.literals.from()([READER_AGENT_ID, WORKER_AGENT_ID]);
 

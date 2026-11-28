@@ -67,7 +67,6 @@ export const getThreadStates = createServerFn({ method: "GET" })
     ).throws<ServerFnError>((error) =>
       matchError(error, {
         DatabaseError: () => toServerFnError.serverError("Failed to load thread run state"),
-        ReconcileRunsError: () => toServerFnError.serverError("Failed to list active runs"),
       }),
     ),
   );

@@ -71,13 +71,6 @@ const isRecoverableFailure = (part: ToolUIPart<ThreadUITools>): boolean => {
         case "matches":
           return false;
       }
-    case "tool-webFetch":
-      switch (part.output.type) {
-        case "error":
-          return true;
-        case "success":
-          return false;
-      }
     case "tool-searchFiles":
       switch (part.output.type) {
         case "error":
@@ -91,6 +84,7 @@ const isRecoverableFailure = (part: ToolUIPart<ThreadUITools>): boolean => {
     case "tool-listFiles":
     case "tool-recall":
     case "tool-searchNotes":
+    case "tool-webFetch":
     case "tool-webSearch":
     case "tool-createNote":
       return false;

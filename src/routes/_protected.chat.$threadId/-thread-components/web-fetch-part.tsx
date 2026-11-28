@@ -13,7 +13,7 @@ type WebFetchPartProps = {
 export const WebFetchPart = ({ part }: WebFetchPartProps) => {
   const { externalLinkModal, requestExternalLink } = useExternalLinkSafety();
 
-  if (part.output?.type !== "success") {
+  if (part.state !== "output-available") {
     return <AssistantToolPart part={part} />;
   }
 
