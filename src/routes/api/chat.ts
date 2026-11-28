@@ -20,7 +20,7 @@ import { memoryKit, type MemoryKit } from "@/lib/memory-kit.server";
 import { authMiddleware } from "@/lib/middleware/auth.middleware";
 import { resolveProviderKey } from "@/lib/middleware/resolve-provider-key.server";
 import { resolveThread } from "@/lib/middleware/resolve-thread.server";
-import { modelCapabilityLevels } from "@/lib/model-capability";
+import { ModelOptions } from "@/lib/model-option";
 import type { SafeId } from "@/lib/safe-id";
 import { createSafeId } from "@/lib/safe-id";
 import { getMnemonicAgent } from "@/mastra/agents/id.server";
@@ -29,7 +29,7 @@ import type { WorkTiming } from "@/routes/_protected.chat.$threadId/-thread-type
 
 import { toThreadUIStream } from "./-chat-shared.server";
 
-export const uiMessageSchema = v.object({
+const uiMessageSchema = v.object({
   id: v.pipe(v.string(), v.nanoid()),
   role: v.picklist(["system", "user", "assistant"]),
   parts: v.array(v.any()),
@@ -40,13 +40,12 @@ const chatRequestSchema = v.object({
   threadId: v.pipe(v.string(), v.nanoid()),
   messages: v.array(uiMessageSchema),
   settings: v.object({
-    modelCapability: v.picklist(modelCapabilityLevels),
+    modelOption: v.picklist(ModelOptions.values),
   }),
   trigger: v.optional(v.picklist(["submit-message", "regenerate-message"])),
   id: v.optional(v.pipe(v.string(), v.nanoid())),
   messageId: v.optional(v.pipe(v.string(), v.nanoid())),
   metadata: v.optional(v.unknown()),
-  resourceId: v.optional(v.pipe(v.string(), v.nanoid())),
 });
 
 type ChatRequest = v.InferOutput<typeof chatRequestSchema>;
@@ -90,16 +89,63 @@ const getOpenWork = (timing: RunTiming): WorkTiming | undefined => {
   return last && !last.endedAt ? last : undefined;
 };
 
-const endWork = async (ctx: ChatCtx, runId: SafeId<"run">, timing: RunTiming) => {
+type PersistWorkTimingsInput = {
+  threadId: string;
+  timing: RunTiming;
+  userMessageId: string;
+};
+
+const persistWorkTimings = async (
+  ctx: ChatCtx,
+  { threadId, timing, userMessageId }: PersistWorkTimingsInput,
+) => {
+  (
+    await ctx.db.run((db) =>
+      db
+        .insert(threadReply)
+        .values({ userMessageId, threadId, workTimings: timing.workTimings })
+        .onConflictDoUpdate({
+          target: threadReply.userMessageId,
+          set: { workTimings: timing.workTimings },
+        }),
+    )
+  ).tapError(console.error);
+};
+
+type StartWorkInput = {
+  runId: SafeId<"run">;
+  threadId: string;
+  timing: RunTiming;
+  userMessageId: string;
+};
+
+const startWork = async (
+  ctx: ChatCtx,
+  { runId, threadId, timing, userMessageId }: StartWorkInput,
+) => {
+  if (getOpenWork(timing)) {
+    return;
+  }
+
+  timing.workTimings.push({ startedAt: Temporal.Now.instant().toString() });
+  (await ctx.durableAgents.publishRunTiming({ runId, timing })).tapError(console.error);
+  await persistWorkTimings(ctx, { threadId, timing, userMessageId });
+};
+
+type EndWorkInput = {
+  runId: SafeId<"run">;
+  threadId: string;
+  timing: RunTiming;
+  userMessageId: string;
+};
+
+const endWork = async (ctx: ChatCtx, { runId, threadId, timing, userMessageId }: EndWorkInput) => {
   const openWork = getOpenWork(timing);
   if (!openWork) return;
 
   openWork.endedAt = Temporal.Now.instant().toString();
-  const published = await ctx.durableAgents.publishRunTiming({ runId, timing });
-
-  if (Result.isError(published)) {
-    console.error(published.error);
-  }
+  (await ctx.durableAgents.publishRunTiming({ runId, timing })).tapError(console.error);
+  await persistWorkTimings(ctx, { threadId, timing, userMessageId });
 };
 
 type SettleRunInput = {
@@ -116,27 +162,15 @@ const settleRun = async (
   { status, runId, threadId, timing, userId, userMessageId }: SettleRunInput,
 ) => {
   const finishedAt = new Date();
-  const [recorded, timed] = await Promise.all([
+  const [recorded] = await Promise.all([
     ctx.db.run((db) =>
       db.update(threadRun).set({ status, finishedAt }).where(eq(threadRun.runId, runId)),
     ),
-    ctx.db.run((db) =>
-      db
-        .insert(threadReply)
-        .values({ userMessageId, threadId, workTimings: timing.workTimings })
-        .onConflictDoUpdate({
-          target: threadReply.userMessageId,
-          set: { workTimings: timing.workTimings },
-        }),
-    ),
+    persistWorkTimings(ctx, { threadId, timing, userMessageId }),
   ]);
 
   if (Result.isError(recorded)) {
     console.error(recorded.error);
-  }
-
-  if (Result.isError(timed)) {
-    console.error(timed.error);
   }
 
   const published = await ctx.durableAgents.publishRunEvent({ runId, status, threadId, userId });
@@ -147,7 +181,7 @@ const settleRun = async (
 };
 
 const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
-  const [{ agentId, thread, topicId }, providerKey] = yield* await Kit.promiseAll([
+  const [{ agentId, resourceId, topicId }, providerKey] = yield* await Kit.promiseAll([
     resolveThread(ctx, { threadId: input.body.threadId, userId: input.userId }),
     resolveProviderKey(ctx, input.userId),
   ]);
@@ -178,7 +212,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
   const requestContext = new RequestContext<MnemonicRequestContext>();
   requestContext.set("providerKeyId", providerKey.id);
   requestContext.set("userId", input.userId);
-  requestContext.set("modelCapability", input.body.settings.modelCapability);
+  requestContext.set("modelOption", input.body.settings.modelOption);
   requestContext.set("threadId", input.body.threadId);
 
   if (topicId) {
@@ -212,9 +246,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
   yield* await Kit.promiseAll([
     ctx.durableAgents.connect(),
     ctx.memory.saveMessages({
-      messages: new MessageList({ threadId, resourceId: thread.resourceId })
-        .add(messagesToSend, "user")
-        .get.all.db(),
+      messages: new MessageList({ threadId, resourceId }).add(messagesToSend, "user").get.all.db(),
     }),
   ]);
 
@@ -225,7 +257,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
         delegation: { messageFilter: () => [] },
         maxSteps: 10,
         memory: {
-          resource: thread.resourceId,
+          resource: resourceId,
           thread: threadId,
         },
         requestContext,
@@ -233,12 +265,11 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
         untilIdle: true,
         onChunk: async (chunk) => {
           if (chunk.type === "text-start") {
-            await endWork(ctx, runId, timing);
+            await endWork(ctx, { runId, threadId, timing, userMessageId });
           }
 
-          if (WorkStartChunk.is(chunk.type) && !getOpenWork(timing)) {
-            timing.workTimings.push({ startedAt: Temporal.Now.instant().toString() });
-            (await ctx.durableAgents.publishRunTiming({ runId, timing })).tapError(console.error);
+          if (WorkStartChunk.is(chunk.type)) {
+            await startWork(ctx, { runId, threadId, timing, userMessageId });
           }
         },
         onFinish: async (event) => {
@@ -246,7 +277,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
 
           if (finishReason === "error") return;
 
-          await endWork(ctx, runId, timing);
+          await endWork(ctx, { runId, threadId, timing, userMessageId });
           await settleRun(ctx, {
             status: finishReason === "abort" ? "aborted" : "finished",
             runId,
@@ -259,7 +290,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
         onError: async ({ error }) => {
           console.error(error);
 
-          await endWork(ctx, runId, timing);
+          await endWork(ctx, { runId, threadId, timing, userMessageId });
           // A fatal error throws out of the durable loop before its final step, which is the
           // only place the reply is written; keep the steps that completed and were shown.
           const saved = await ctx.memory.saveMessages({
@@ -291,6 +322,7 @@ const chatFn = Kit.gen(async function* (ctx: ChatCtx, input: ChatInput) {
     runId,
     agentId,
     status: "running" as const,
+    versionedNoteIds: [],
     startedAt: new Date(),
     finishedAt: null,
   };

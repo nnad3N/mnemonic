@@ -15,7 +15,7 @@ import { resolveThread } from "@/lib/middleware/resolve-thread.server";
 import type { SafeId } from "@/lib/safe-id";
 import { getMnemonicAgent } from "@/mastra/agents/id.server";
 
-import { reconcileRuns, toThreadUIStream } from "./-chat-shared.server";
+import { isRunAliveInProcess, reconcileRuns, toThreadUIStream } from "./-chat-shared.server";
 
 /**
  * `observe` blocks forever on a topic whose producer died without a terminal event; this only has
@@ -54,9 +54,9 @@ const reconnectFn = Kit.gen(async function* (ctx: ChatCtx, input: ReconnectInput
 
   const runId = run.runId;
 
-  const dead = yield* await reconcileRuns(ctx, [
-    { runId, threadId: input.threadId, userId: input.userId },
-  ]);
+  const dead = yield* await reconcileRuns(ctx, {
+    runs: [{ runId, threadId: input.threadId, userId: input.userId }],
+  });
 
   if (dead.includes(runId)) {
     return Result.err(new ActiveRunError({ message: "No active run" }));
@@ -80,14 +80,7 @@ const reconnectFn = Kit.gen(async function* (ctx: ChatCtx, input: ReconnectInput
     try: async () =>
       getMnemonicAgent(agentId).observe(runId, {
         idleTimeoutMs: OBSERVE_IDLE_MS,
-        isAlive: async () => {
-          const current = await ctx.db.run((db) =>
-            db.query.threadRun.findFirst({ where: { runId }, columns: { status: true } }),
-          );
-
-          // A transient read failure must not kill a live stream.
-          return Result.isError(current) || current.value?.status === "running";
-        },
+        isAlive: () => isRunAliveInProcess(runId),
       }),
     catch: () => new ActiveRunError({ message: "Run is no longer observable" }),
   });
@@ -126,7 +119,6 @@ export const Route = createFileRoute("/api/chat/$threadId/stream")({
               MemoryError: () => new Response("Internal Server Error", { status: 500 }),
               DurableAgentsError: () => new Response("Internal Server Error", { status: 500 }),
               ThreadNotFoundError: () => new Response("Not Found", { status: 404 }),
-              ReconcileRunsError: () => new Response("Internal Server Error", { status: 500 }),
             }),
         });
       },

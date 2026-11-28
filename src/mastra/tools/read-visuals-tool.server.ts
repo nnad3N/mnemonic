@@ -1,29 +1,46 @@
 import type { ToolResultOutput } from "@ai-sdk/provider-utils";
+import type { RequestContext } from "@mastra/core/request-context";
 import { createTool } from "@mastra/core/tools";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import { Result } from "better-result";
 import * as v from "valibot";
 
+import { downloadUrl } from "@/lib/download-url.server";
 import { ToolError } from "@/lib/errors/tool-error";
 import { ImageMimeType } from "@/lib/file-validation";
+import type { GetAttachmentError } from "@/lib/get-attachment.server";
+import { GetFileError } from "@/lib/get-file.server";
 import { mentionKeyFormat } from "@/lib/mention-key";
+import type { MnemonicRequestContext } from "@/mastra/request-context.server";
 import { mnemonicRequestContextSchema } from "@/mastra/request-context.server";
 import {
   extractFile,
   loadMentionedFile,
   visualSchema,
 } from "@/mastra/tools/file-tool-helpers.server";
-import { toToolInputSchema } from "@/mastra/tools/tool-input-schema.server";
 
 const inputSchema = v.object({
-  fileKey: v.pipe(
-    v.string(),
-    v.nonEmpty(),
-    v.description(
-      `Mention key of the file, in the shape ${mentionKeyFormat(["file", "attachment"])}.`,
+  fileKey: v.optional(
+    v.pipe(
+      v.string(),
+      v.nonEmpty(),
+      v.description(
+        `Mention key of the file, in the shape ${mentionKeyFormat(["file", "attachment"])}. Pass this or \`url\`.`,
+      ),
+    ),
+  ),
+  url: v.optional(
+    v.pipe(
+      v.string(),
+      v.url(),
+      v.description(
+        "Link to the file itself, not to a page that displays it. Pass this or `fileKey`.",
+      ),
     ),
   ),
 });
+
+type ReadVisualsInput = v.InferOutput<typeof inputSchema>;
 
 const outputSchema = v.variant("type", [
   v.object({
@@ -39,6 +56,52 @@ const outputSchema = v.variant("type", [
 ]);
 
 type ReadVisualsOutput = v.InferOutput<typeof outputSchema>;
+
+type VisualSource = {
+  bytes: Uint8Array;
+  displayName: string;
+  mimeType: string;
+};
+
+type LoadSourceInput = {
+  abortSignal: AbortSignal | undefined;
+  input: ReadVisualsInput;
+  requestContext: RequestContext<MnemonicRequestContext> | undefined;
+};
+
+const loadSource = async ({
+  abortSignal,
+  input,
+  requestContext,
+}: LoadSourceInput): Promise<Result<VisualSource, GetFileError | GetAttachmentError>> => {
+  if (input.fileKey) {
+    const file = await loadMentionedFile({ fileKey: input.fileKey, requestContext });
+
+    if (Result.isError(file)) {
+      return Result.err(file.error);
+    }
+
+    const { bytes, displayName, mimeType } = file.value;
+
+    return Result.ok({ bytes, displayName, mimeType });
+  }
+
+  const url = input.url;
+
+  if (!url) {
+    return Result.err(new GetFileError({ message: "Pass either a fileKey or a url." }));
+  }
+
+  const downloaded = await downloadUrl({ abortSignal, url });
+
+  if (Result.isError(downloaded)) {
+    return Result.err(new GetFileError({ message: `"${url}" could not be downloaded.` }));
+  }
+
+  const { bytes, mimeType } = downloaded.value;
+
+  return Result.ok({ bytes, displayName: url, mimeType });
+};
 
 const toModelOutput = (output: ReadVisualsOutput): ToolResultOutput => {
   if (output.type === "error") {
@@ -73,18 +136,22 @@ const toModelOutput = (output: ReadVisualsOutput): ToolResultOutput => {
 
 export const readVisualsTool = createTool({
   id: "read-visuals",
-  inputSchema: toToolInputSchema(inputSchema),
+  inputSchema: toStandardJsonSchema(inputSchema),
   outputSchema: toStandardJsonSchema(outputSchema),
   requestContextSchema: toStandardJsonSchema(mnemonicRequestContextSchema),
-  description: "Reads the images in one file; an image file comes back as itself.",
-  execute: async ({ fileKey }, context): Promise<ReadVisualsOutput> => {
-    const file = await loadMentionedFile({ fileKey, requestContext: context.requestContext });
+  description: "Reads the images in one file or at one URL; an image comes back as itself.",
+  execute: async (input, { abortSignal, requestContext }): Promise<ReadVisualsOutput> => {
+    const source = await loadSource({
+      abortSignal,
+      input,
+      requestContext,
+    });
 
-    if (Result.isError(file)) {
-      return { type: "error", message: file.error.message };
+    if (Result.isError(source)) {
+      return { type: "error", message: source.error.message };
     }
 
-    const { bytes, displayName, mimeType } = file.value;
+    const { bytes, displayName, mimeType } = source.value;
 
     if (ImageMimeType.is(mimeType)) {
       return {
